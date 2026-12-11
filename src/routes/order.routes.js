@@ -13,6 +13,7 @@ import {
   getOrderAnalytics,
   getMonthlySales,
   getTopSellingProducts,
+  getAdminDashboardOverview,
 } from "../controllers/order.controller.js";
 import { authMiddleware } from "../middleware/auth.middleware.js";
 import { adminAuthMiddleware } from "../middleware/adminAuth.middleware.js";
@@ -27,6 +28,7 @@ router.patch("/:id/request-return", authMiddleware, requestReturn);
 
 // Admin Routes
 router.get("/", adminAuthMiddleware, getOrders);
+router.get("/dashboard", adminAuthMiddleware, getAdminDashboardOverview);
 router.get("/summary", adminAuthMiddleware, getOrderSummary);
 router.get("/analytics", adminAuthMiddleware, getOrderAnalytics);
 router.get("/monthly-sales", adminAuthMiddleware, getMonthlySales);

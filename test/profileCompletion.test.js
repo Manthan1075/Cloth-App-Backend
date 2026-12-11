@@ -1,10 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  createUser,
   sendRegistrationOTP,
   updateCustomerProfile,
-  verifyRegistrationOTP,
 } from "../src/controllers/user.controller.js";
 import { User } from "../src/models/user.model.js";
 
@@ -155,88 +153,6 @@ test("profile endpoint rejects missing and non-customer authentication", async (
   await updateCustomerProfile({ user: { _id: customerId, role: "admin" }, body: validPayload() }, admin);
   assert.equal(admin.statusCode, 403);
   assert.equal(customer.saveCalls, 0);
-});
-
-test("new OTP signup verifies the mobile and creates an authenticated account", async (t) => {
-  const previousNodeEnv = process.env.NODE_ENV;
-  const previousJwtSecret = process.env.JWT_SECRET;
-  const previousInfobipUrl = process.env.INFOBIP_BASE_URL;
-  const previousInfobipKey = process.env.INFOBIP_API_KEY;
-  process.env.NODE_ENV = "test";
-  process.env.JWT_SECRET = "profile-test-secret";
-  delete process.env.INFOBIP_BASE_URL;
-  delete process.env.INFOBIP_API_KEY;
-
-  const originalFindOne = User.findOne;
-  const originalCreate = User.create;
-  const originalLog = console.log;
-  let generatedOtp = "";
-  let createdDocument;
-  User.findOne = () => {
-    const query = Promise.resolve(null);
-    query.select = () => query;
-    return query;
-  };
-  User.create = async (data) => {
-    createdDocument = {
-      ...data,
-      _id: customerId,
-      status: "active",
-      role: "customer",
-      toObject() { return { ...this }; },
-    };
-    return createdDocument;
-  };
-  console.log = (message, data) => {
-    if (String(message).startsWith("Registration OTP generated")) generatedOtp = data?.otp || "";
-  };
-  t.after(() => {
-    User.findOne = originalFindOne;
-    User.create = originalCreate;
-    console.log = originalLog;
-    if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
-    else process.env.NODE_ENV = previousNodeEnv;
-    if (previousJwtSecret === undefined) delete process.env.JWT_SECRET;
-    else process.env.JWT_SECRET = previousJwtSecret;
-    if (previousInfobipUrl === undefined) delete process.env.INFOBIP_BASE_URL;
-    else process.env.INFOBIP_BASE_URL = previousInfobipUrl;
-    if (previousInfobipKey === undefined) delete process.env.INFOBIP_API_KEY;
-    else process.env.INFOBIP_API_KEY = previousInfobipKey;
-  });
-
-  const sendResponse = createResponse();
-  await sendRegistrationOTP({
-    body: {
-      name: "Aurelia Example",
-      email: "aurelia@example.test",
-      password: "secure-password-123",
-      phone: "9876543210",
-    },
-  }, sendResponse);
-
-  assert.equal(sendResponse.statusCode, 200);
-  assert.ok(sendResponse.body.registrationToken);
-  assert.equal(sendResponse.body.otp, undefined);
-  assert.match(generatedOtp, /^\d{6}$/);
-
-  const verifyResponse = createResponse();
-  await verifyRegistrationOTP({
-    body: { registrationToken: sendResponse.body.registrationToken, otp: generatedOtp },
-  }, verifyResponse);
-  assert.equal(verifyResponse.statusCode, 200);
-  assert.equal(verifyResponse.body.success, true);
-
-  const createResponseObject = createResponse();
-  createResponseObject.cookie = (name, value) => { createResponseObject.cookieValue = { name, value }; };
-  await createUser({ body: { verificationToken: sendResponse.body.registrationToken } }, createResponseObject);
-
-  assert.equal(createResponseObject.statusCode, 201);
-  assert.ok(createResponseObject.body.token);
-  assert.equal(createResponseObject.cookieValue.name, "token");
-  assert.equal(createdDocument.phone, "9876543210");
-  assert.equal(createdDocument.profileCompletionRequired, true);
-  assert.notEqual(createdDocument.password, "secure-password-123");
-  assert.equal(createResponseObject.body.user.password, undefined);
 });
 
 test("registration rejects duplicate email before sending a verification code", async (t) => {

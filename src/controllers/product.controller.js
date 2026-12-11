@@ -22,6 +22,8 @@ const sendServerError = (res, error, label) => {
 const isValidObjectId = (id) =>
   mongoose.Types.ObjectId.isValid(id);
 
+const ignoredSearchTokens = new Set(["and", "for", "the", "with", "from"]);
+
 const escapeRegex = (value) =>
   value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -64,6 +66,42 @@ const buildProductFilter = async ({ search, category, material, gender, isAvaila
     ];
     if (categoryIds.length) searchConditions.push({ category: { $in: categoryIds } });
     if (colorProductIds.length) searchConditions.push({ _id: { $in: colorProductIds } });
+
+    // Match multi-word searches across fields too (for example, "silk saree"
+    // can match a product whose fabric is Silk and category is Sarees).
+    const searchTokens = [...new Set(searchTerm.split(/\s+/).filter((token) => token.length > 1 && !ignoredSearchTokens.has(token.toLowerCase())))].slice(0, 6);
+    if (searchTokens.length > 1) {
+      const tokenRegexes = searchTokens.map((token) => new RegExp(escapeRegex(token), "i"));
+      const [tokenCategories, tokenColorVariants] = await Promise.all([
+        Category.find({
+          isActive: true,
+          $or: tokenRegexes.flatMap((tokenRegex) => [{ name: tokenRegex }, { slug: tokenRegex }]),
+        }).select("_id name slug").lean(),
+        ProductVariant.find({
+          isActive: true,
+          $or: tokenRegexes.map((tokenRegex) => ({ color: tokenRegex })),
+        }).select("product color").lean(),
+      ]);
+      const tokenConditions = searchTokens.map((token, index) => {
+        const tokenRegex = tokenRegexes[index];
+        const tokenCategoryIds = tokenCategories
+          .filter((categoryItem) => tokenRegex.test(`${categoryItem.name || ""} ${categoryItem.slug || ""}`))
+          .map((categoryItem) => categoryItem._id);
+        const tokenColorProductIds = [...new Map(tokenColorVariants
+          .filter((variant) => tokenRegex.test(variant.color || ""))
+          .map((variant) => [String(variant.product), variant.product])).values()];
+        const tokenSearchConditions = [
+          { name: tokenRegex },
+          { description: tokenRegex },
+          { fabric: tokenRegex },
+        ];
+        if (tokenCategoryIds.length) tokenSearchConditions.push({ category: { $in: tokenCategoryIds } });
+        if (tokenColorProductIds.length) tokenSearchConditions.push({ _id: { $in: tokenColorProductIds } });
+        return { $or: tokenSearchConditions };
+      });
+      searchConditions.push({ $and: tokenConditions });
+    }
+
     conditions.push({ $or: searchConditions });
   }
 
@@ -317,6 +355,8 @@ export const getProducts = async (req, res) => {
     const limitNumber = Math.min(Math.max(Number(limit) || 10, 1), 100);
     const skip = (pageNumber - 1) * limitNumber;
     const productFilter = await buildProductFilter(req.query);
+    const searchTerm = String(req.query.search || "").trim().slice(0, 100);
+    const searchTokens = [...new Set(searchTerm.split(/\s+/).filter((token) => token.length > 1 && !ignoredSearchTokens.has(token.toLowerCase())))].slice(0, 6);
     const variantFilter = buildVariantFilter({
       color: req.query.color,
       minPrice,
@@ -373,11 +413,44 @@ export const getProducts = async (req, res) => {
         },
       },
       { $unwind: { path: "$category", preserveNullAndEmptyArrays: true } },
+      ...(searchTerm ? [{
+        $addFields: {
+          _searchRank: {
+            $add: [
+              { $cond: [{ $regexMatch: { input: { $ifNull: ["$name", ""] }, regex: new RegExp(`^${escapeRegex(searchTerm)}`, "i") } }, 50, 0] },
+              { $cond: [{ $regexMatch: { input: { $ifNull: ["$name", ""] }, regex: new RegExp(escapeRegex(searchTerm), "i") } }, 30, 0] },
+              { $cond: [{ $regexMatch: { input: { $ifNull: ["$category.name", ""] }, regex: new RegExp(escapeRegex(searchTerm), "i") } }, 20, 0] },
+              { $cond: [{ $regexMatch: { input: { $ifNull: ["$fabric", ""] }, regex: new RegExp(escapeRegex(searchTerm), "i") } }, 15, 0] },
+              ...searchTokens.map((token) => ({
+                $cond: [{
+                  $or: [
+                    { $regexMatch: { input: { $ifNull: ["$name", ""] }, regex: new RegExp(escapeRegex(token), "i") } },
+                    { $regexMatch: { input: { $ifNull: ["$category.name", ""] }, regex: new RegExp(escapeRegex(token), "i") } },
+                    { $regexMatch: { input: { $ifNull: ["$fabric", ""] }, regex: new RegExp(escapeRegex(token), "i") } },
+                    {
+                      $regexMatch: {
+                        input: {
+                          $reduce: {
+                            input: { $ifNull: ["$matchedVariants", []] },
+                            initialValue: "",
+                            in: { $concat: ["$$value", " ", { $ifNull: ["$$this.color", ""] }] },
+                          },
+                        },
+                        regex: new RegExp(escapeRegex(token), "i"),
+                      },
+                    },
+                  ],
+                }, 10, 0],
+              })),
+            ],
+          },
+        },
+      }] : []),
       {
         $facet: {
           metadata: [{ $count: "totalProducts" }],
           products: [
-            { $sort: sortOption },
+            { $sort: searchTerm && sort === "newest" ? { _searchRank: -1, ...sortOption } : sortOption },
             { $skip: skip },
             { $limit: limitNumber },
           ],
@@ -497,34 +570,58 @@ export const updateProduct = async (
       });
     }
 
-    if (name?.trim()) {
-      product.name =
-        name.trim();
-
-      product.slug =
-        generateSlug(name);
+    if (typeof name !== "string" || !name.trim()) {
+      return res.status(400).json({ success: false, message: "Product name is required." });
+    }
+    const trimmedName = name.trim();
+    if (trimmedName.length > 120) {
+      return res.status(400).json({ success: false, message: "Product name cannot exceed 120 characters." });
     }
 
-    if (category) {
-      product.category =
-        category;
+    const slug = generateSlug(trimmedName);
+    if (!slug) {
+      return res.status(400).json({ success: false, message: "Product name must include letters or numbers." });
+    }
+    const duplicateProduct = await Product.findOne({ slug, _id: { $ne: product._id } }).select("_id");
+    if (duplicateProduct) {
+      return res.status(409).json({ success: false, message: "Another product already uses this name." });
     }
 
-    if (genders)
-      product.genders =
-        genders;
+    if (typeof category !== "string" || !isValidObjectId(category)) {
+      return res.status(400).json({ success: false, message: "Choose a valid product category." });
+    }
+    const categoryExists = await Category.findById(category).select("_id");
+    if (!categoryExists) {
+      return res.status(404).json({ success: false, message: "The selected category no longer exists." });
+    }
 
-    if (fabric !== undefined)
-      product.fabric =
-        fabric;
+    const normalizedGenders = Array.isArray(genders)
+      ? [...new Set(genders.map((gender) => String(gender).trim().toLowerCase()).filter(Boolean))]
+      : genders === undefined
+        ? product.genders
+        : String(genders).split(",").map((gender) => gender.trim().toLowerCase()).filter(Boolean);
+    if (normalizedGenders.some((gender) => !["male", "female"].includes(gender))) {
+      return res.status(400).json({ success: false, message: "Choose a valid target gender." });
+    }
 
-    if (
-      description !== undefined
-    )
-      product.description =
-        description;
+    const nextFabric = fabric === undefined ? product.fabric : fabric;
+    const nextDescription = description === undefined ? product.description : description;
+    if (typeof nextFabric !== "string" || nextFabric.length > 200) {
+      return res.status(400).json({ success: false, message: "Fabric information must be 200 characters or fewer." });
+    }
+    if (typeof nextDescription !== "string" || nextDescription.length > 2000) {
+      return res.status(400).json({ success: false, message: "Description must be 2,000 characters or fewer." });
+    }
+
+    product.name = trimmedName;
+    product.slug = slug;
+    product.category = category;
+    product.genders = normalizedGenders;
+    product.fabric = nextFabric.trim();
+    product.description = nextDescription.trim();
 
     await product.save();
+    await product.populate("category", "name slug");
 
     return res.status(200).json({
       success: true,
@@ -533,6 +630,9 @@ export const updateProduct = async (
       product,
     });
   } catch (error) {
+    if (error?.code === 11000) {
+      return res.status(409).json({ success: false, message: "Another product already uses this name." });
+    }
     return sendServerError(
       res,
       error,

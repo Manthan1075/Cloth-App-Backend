@@ -3,6 +3,7 @@ import {
   createUser,
   sendRegistrationOTP,
   verifyRegistrationOTP,
+  sendLoginEmailOTP,
   loginUser,
   logoutUser,
   loginAdmin,
@@ -18,6 +19,7 @@ import {
   sendOTPToPhone,
   createAdmin,
 } from "../controllers/user.controller.js";
+import { otpSendRateLimit } from "../middleware/otpRateLimit.middleware.js";
 import { authMiddleware } from "../middleware/auth.middleware.js";
 import { adminAuthMiddleware } from "../middleware/adminAuth.middleware.js";
 import { upload } from "../middleware/multer.middleware.js";
@@ -26,8 +28,9 @@ const router = Router();
 
 // User Routes
 router.post("/create-user", createUser);
-router.post("/register/send-otp", sendRegistrationOTP);
+router.post("/register/send-otp", otpSendRateLimit, sendRegistrationOTP);
 router.post("/register/verify-otp", verifyRegistrationOTP);
+router.post("/login/send-otp", otpSendRateLimit, sendLoginEmailOTP);
 router.post("/login", loginUser);
 router.post("/logout", logoutUser);
 router.post("/verify-phone", verifyPhoneForLogin);

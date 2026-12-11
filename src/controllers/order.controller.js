@@ -4,6 +4,8 @@ import { OrderItem } from "../models/orderItem.model.js";
 import { User } from "../models/user.model.js";
 import { Product } from "../models/product.model.js";
 import { ProductVariant } from "../models/productVariant.model.js";
+import { Category } from "../models/category.model.js";
+import { Review } from "../models/review.model.js";
 import { InventoryTransaction } from "../models/inventoryTransaction.model.js";
 import Razorpay from "razorpay";
 import { getOrderNotificationEvent, sendOrderEmails } from "../utils/orderNotification.js";
@@ -1231,5 +1233,220 @@ export const getTopSellingProducts = async (req, res) => {
     });
   } catch (error) {
     return sendServerError(res, error, "Top Products Error");
+  }
+};
+
+export const getAdminDashboardOverview = async (req, res) => {
+  try {
+    const now = new Date();
+    const currentPeriodStart = new Date(now);
+    currentPeriodStart.setDate(currentPeriodStart.getDate() - 30);
+    const previousPeriodStart = new Date(currentPeriodStart);
+    previousPeriodStart.setDate(previousPeriodStart.getDate() - 30);
+    const trendStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 11, 1));
+    const revenueStatuses = ["SHIPPED", "DELIVERED"];
+    const trackedStatuses = [
+      "PLACED", "CONFIRMED", "PACKED", "SHIPPED", "DELIVERED",
+      "CANCELLED", "RETURN_REQUESTED", "RETURN_APPROVED", "RETURN_REJECTED", "RETURNED",
+    ];
+
+    const [
+      orderStatusRows,
+      periodRows,
+      salesTrend,
+      customerTrend,
+      customerPeriodRows,
+      totalCustomers,
+      totalProducts,
+      availableProducts,
+      totalCategories,
+      activeCategories,
+      inventoryRows,
+      topProducts,
+      categoryRows,
+      recentOrders,
+      lowStockVariants,
+      reviewStats,
+    ] = await Promise.all([
+      Order.aggregate([
+        { $group: { _id: "$status", count: { $sum: 1 }, revenue: { $sum: { $cond: [{ $in: ["$status", revenueStatuses] }, "$totalAmount", 0] } } } },
+      ]),
+      Order.aggregate([
+        { $match: { createdAt: { $gte: previousPeriodStart } } },
+        {
+          $group: {
+            _id: { $cond: [{ $gte: ["$createdAt", currentPeriodStart] }, "current", "previous"] },
+            orders: { $sum: 1 },
+            revenue: { $sum: { $cond: [{ $in: ["$status", revenueStatuses] }, "$totalAmount", 0] } },
+          },
+        },
+      ]),
+      Order.aggregate([
+        { $match: { createdAt: { $gte: trendStart } } },
+        {
+          $group: {
+            _id: { $dateToString: { format: "%Y-%m", date: "$createdAt" } },
+            orders: { $sum: 1 },
+            revenue: { $sum: { $cond: [{ $in: ["$status", revenueStatuses] }, "$totalAmount", 0] } },
+          },
+        },
+        { $sort: { _id: 1 } },
+      ]),
+      User.aggregate([
+        { $match: { role: "customer", createdAt: { $gte: trendStart } } },
+        { $group: { _id: { $dateToString: { format: "%Y-%m", date: "$createdAt" } }, customers: { $sum: 1 } } },
+        { $sort: { _id: 1 } },
+      ]),
+      User.aggregate([
+        { $match: { role: "customer", createdAt: { $gte: previousPeriodStart } } },
+        {
+          $group: {
+            _id: { $cond: [{ $gte: ["$createdAt", currentPeriodStart] }, "current", "previous"] },
+            count: { $sum: 1 },
+          },
+        },
+      ]),
+      User.countDocuments({ role: "customer" }),
+      Product.countDocuments(),
+      Product.countDocuments({ isAvailable: true }),
+      Category.countDocuments(),
+      Category.countDocuments({ isActive: true }),
+      ProductVariant.aggregate([
+        { $match: { isActive: true } },
+        {
+          $group: {
+            _id: null,
+            totalVariants: { $sum: 1 },
+            unitsInStock: { $sum: "$currentStock" },
+            lowStockVariants: { $sum: { $cond: [{ $and: [{ $gt: ["$currentStock", 0] }, { $lte: ["$currentStock", 5] }] }, 1, 0] } },
+            outOfStockVariants: { $sum: { $cond: [{ $lte: ["$currentStock", 0] }, 1, 0] } },
+            stockValue: { $sum: { $multiply: ["$currentStock", "$sellingPrice"] } },
+          },
+        },
+      ]),
+      OrderItem.aggregate([
+        { $lookup: { from: Order.collection.name, localField: "order", foreignField: "_id", as: "order" } },
+        { $unwind: "$order" },
+        { $match: { "order.status": { $in: revenueStatuses } } },
+        { $group: { _id: "$product", units: { $sum: "$quantity" }, revenue: { $sum: "$totalPrice" } } },
+        { $sort: { units: -1, revenue: -1 } },
+        { $limit: 5 },
+        { $lookup: { from: Product.collection.name, localField: "_id", foreignField: "_id", as: "product" } },
+        { $unwind: "$product" },
+        { $lookup: { from: Category.collection.name, localField: "product.category", foreignField: "_id", as: "category" } },
+        { $unwind: { path: "$category", preserveNullAndEmptyArrays: true } },
+        {
+          $lookup: {
+            from: ProductVariant.collection.name,
+            let: { productId: "$product._id" },
+            pipeline: [
+              { $match: { $expr: { $eq: ["$product", "$$productId"] }, isActive: true } },
+              { $sort: { currentStock: -1 } },
+              { $limit: 1 },
+              { $project: { coverImage: 1 } },
+            ],
+            as: "variant",
+          },
+        },
+        {
+          $project: {
+            _id: 0,
+            productId: "$_id",
+            name: "$product.name",
+            category: { $ifNull: ["$category.name", "Apparel"] },
+            image: { $arrayElemAt: ["$variant.coverImage", 0] },
+            units: 1,
+            revenue: 1,
+          },
+        },
+      ]),
+      Product.aggregate([
+        { $group: { _id: "$category", products: { $sum: 1 }, available: { $sum: { $cond: ["$isAvailable", 1, 0] } } } },
+        { $lookup: { from: Category.collection.name, localField: "_id", foreignField: "_id", as: "category" } },
+        { $unwind: { path: "$category", preserveNullAndEmptyArrays: true } },
+        { $sort: { products: -1, "category.name": 1 } },
+        { $project: { _id: 0, name: { $ifNull: ["$category.name", "Uncategorized"] }, products: 1, available: 1 } },
+      ]),
+      Order.find()
+        .sort({ createdAt: -1 })
+        .limit(7)
+        .populate("customer", "name email")
+        .populate("orderItems", "quantity")
+        .lean(),
+      ProductVariant.find({ isActive: true, currentStock: { $lte: 5 } })
+        .sort({ currentStock: 1, updatedAt: -1 })
+        .limit(6)
+        .populate("product", "name")
+        .lean(),
+      Review.aggregate([
+        { $group: { _id: null, count: { $sum: 1 }, averageRating: { $avg: "$rating" } } },
+      ]),
+    ]);
+
+    const orderStatusMap = new Map(orderStatusRows.map((row) => [row._id, row]));
+    const currentPeriod = periodRows.find((row) => row._id === "current") || { orders: 0, revenue: 0 };
+    const previousPeriod = periodRows.find((row) => row._id === "previous") || { orders: 0, revenue: 0 };
+    const currentCustomerPeriod = customerPeriodRows.find((row) => row._id === "current")?.count || 0;
+    const previousCustomerPeriod = customerPeriodRows.find((row) => row._id === "previous")?.count || 0;
+    const inventory = inventoryRows[0] || { totalVariants: 0, unitsInStock: 0, lowStockVariants: 0, outOfStockVariants: 0, stockValue: 0 };
+    const statuses = trackedStatuses.map((status) => ({ status, count: orderStatusMap.get(status)?.count || 0 }));
+    const trackedRevenue = orderStatusRows.reduce((total, row) => total + (row.revenue || 0), 0);
+    const categoryDistribution = categoryRows.length > 8
+      ? [
+          ...categoryRows.slice(0, 7),
+          categoryRows.slice(7).reduce((other, row) => ({
+            name: "Other categories",
+            products: other.products + row.products,
+            available: other.available + row.available,
+          }), { name: "Other categories", products: 0, available: 0 }),
+        ]
+      : categoryRows;
+    const revenueOrderCount = revenueStatuses.reduce((total, status) => total + (orderStatusMap.get(status)?.count || 0), 0);
+
+    return res.status(200).json({
+      success: true,
+      generatedAt: now,
+      metrics: {
+        totalRevenue: trackedRevenue,
+        averageOrderValue: revenueOrderCount ? trackedRevenue / revenueOrderCount : 0,
+        totalOrders: orderStatusRows.reduce((total, row) => total + row.count, 0),
+        pendingOrders: ["PLACED", "CONFIRMED", "PACKED"].reduce((total, status) => total + (orderStatusMap.get(status)?.count || 0), 0),
+        returnRequests: orderStatusMap.get("RETURN_REQUESTED")?.count || 0,
+        deliveredOrders: orderStatusMap.get("DELIVERED")?.count || 0,
+        last30DaysRevenue: currentPeriod.revenue || 0,
+        previous30DaysRevenue: previousPeriod.revenue || 0,
+        last30DaysOrders: currentPeriod.orders || 0,
+        previous30DaysOrders: previousPeriod.orders || 0,
+        totalCustomers,
+        newCustomersLast30Days: currentCustomerPeriod,
+        previousNewCustomers: previousCustomerPeriod,
+        totalProducts,
+        availableProducts,
+        totalCategories,
+        activeCategories,
+        ...inventory,
+        totalReviews: reviewStats[0]?.count || 0,
+        averageRating: reviewStats[0]?.averageRating || 0,
+      },
+      orderStatuses: statuses,
+      salesTrend,
+      customerTrend,
+      topProducts,
+      categoryDistribution,
+      recentOrders: recentOrders.map((order) => ({
+        _id: order._id,
+        orderNumber: order.orderNumber,
+        status: order.status,
+        totalAmount: order.totalAmount,
+        paymentStatus: order.paymentStatus,
+        createdAt: order.createdAt,
+        customer: order.customer,
+        itemCount: (order.orderItems || []).reduce((total, item) => total + (item.quantity || 0), 0),
+      })),
+      lowStockVariants,
+      range: { start: trendStart, end: now },
+    });
+  } catch (error) {
+    return sendServerError(res, error, "Admin Dashboard Overview Error");
   }
 };

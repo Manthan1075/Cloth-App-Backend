@@ -9,6 +9,7 @@ import {
   getCloudinaryPublicIdFromUrl,
 } from "../utils/imageUpload.js";
 import { sendEmail } from "../utils/emailSend.js";
+import { EmailOtpChallenge } from "../models/emailOtpChallenge.model.js";
 import {
   clearResetToken,
   getUserID,
@@ -16,12 +17,19 @@ import {
   validateToken,
   validateOTP,
   setOTP,
-  setRegistrationChallenge,
-  getRegistrationChallenge,
-  clearRegistrationChallenge,
 } from "../utils/store.js";
-import axios from 'axios';
 import { sendSms } from "../utils/sendOTP.js";
+import {
+  OTP_MAX_ATTEMPTS,
+  OTP_MAX_SENDS_PER_WINDOW,
+  OTP_RESEND_COOLDOWN_MS,
+  OTP_SEND_WINDOW_MS,
+  OTP_TTL_MS,
+  generateEmailOtp,
+  hashEmailOtp,
+  hashRegistrationToken,
+  secureHashEquals,
+} from "../utils/emailOtp.js";
 
 const cookieOptions = {
   httpOnly: true,
@@ -56,90 +64,240 @@ const isValidObjectId = (id) => mongoose.Types.ObjectId.isValid(id);
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 function generateOTP() {
-  return Math.floor(100000 + Math.random() * 900000).toString();
+  return generateEmailOtp();
 }
 
-const normalizeEmail = (email) => email?.trim().toLowerCase();
+const normalizeEmail = (email) =>
+  typeof email === "string" ? email.trim().toLowerCase() : "";
+
+const validEmail = (email) =>
+  typeof email === "string" &&
+  email.length <= 254 &&
+  /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+
+const otpRequestError = (statusCode, message, retryAfterSeconds = undefined) =>
+  Object.assign(new Error(message), { statusCode, retryAfterSeconds });
+
+export const issueEmailOtp = async ({
+  email,
+  purpose,
+  registrationToken,
+  pendingRegistration,
+  sendEmailFn = sendEmail,
+  nowProvider = () => new Date(),
+}) => {
+  const now = nowProvider();
+  let existing = await EmailOtpChallenge.findOne({ email, purpose });
+
+  if (existing?.lastSentAt) {
+    const cooldownRemaining =
+      OTP_RESEND_COOLDOWN_MS - (now.getTime() - existing.lastSentAt.getTime());
+    if (cooldownRemaining > 0) {
+      throw otpRequestError(
+        429,
+        "Please wait before requesting another verification code.",
+        Math.ceil(cooldownRemaining / 1000),
+      );
+    }
+  }
+
+  const windowExpired =
+    !existing?.windowStartedAt ||
+    now.getTime() - existing.windowStartedAt.getTime() >= OTP_SEND_WINDOW_MS;
+  if (
+    existing &&
+    !windowExpired &&
+    existing.sendCount >= OTP_MAX_SENDS_PER_WINDOW
+  ) {
+    const retryAfterSeconds = Math.max(
+      1,
+      Math.ceil(
+        (OTP_SEND_WINDOW_MS -
+          (now.getTime() - existing.windowStartedAt.getTime())) /
+          1000,
+      ),
+    );
+    throw otpRequestError(
+      429,
+      "Too many verification code requests. Please try again later.",
+      retryAfterSeconds,
+    );
+  }
+
+  const otp = generateEmailOtp();
+  const otpHash = hashEmailOtp({ otp, email, purpose });
+  const nextRegistrationToken =
+    purpose === "signup"
+      ? registrationToken || crypto.randomBytes(32).toString("hex")
+      : undefined;
+  const setValues = {
+    otpHash,
+    expiresAt: new Date(now.getTime() + OTP_TTL_MS),
+    lastSentAt: now,
+    attempts: 0,
+    consumedAt: null,
+    verifiedAt: null,
+  };
+  const unsetValues = {};
+
+  if (purpose === "signup") {
+    Object.assign(setValues, {
+      registrationTokenHash: hashRegistrationToken(nextRegistrationToken),
+      name: pendingRegistration.name,
+      phone: pendingRegistration.phone,
+      passwordHash: pendingRegistration.passwordHash,
+    });
+  } else {
+    unsetValues.registrationTokenHash = "";
+    unsetValues.name = "";
+    unsetValues.phone = "";
+    unsetValues.passwordHash = "";
+  }
+
+  let challenge;
+  if (existing) {
+    const update = { $set: setValues };
+    if (windowExpired) {
+      setValues.windowStartedAt = now;
+      setValues.sendCount = 1;
+    } else {
+      update.$inc = { sendCount: 1 };
+    }
+    if (Object.keys(unsetValues).length) update.$unset = unsetValues;
+
+    challenge = await EmailOtpChallenge.findOneAndUpdate(
+      { _id: existing._id, lastSentAt: existing.lastSentAt },
+      update,
+      { new: true },
+    );
+    if (!challenge) {
+      throw otpRequestError(
+        429,
+        "Please wait before requesting another verification code.",
+        60,
+      );
+    }
+  } else {
+    Object.assign(setValues, { windowStartedAt: now, sendCount: 1 });
+    try {
+      challenge = await EmailOtpChallenge.create({
+        email,
+        purpose,
+        ...setValues,
+      });
+    } catch (error) {
+      if (error?.code === 11000) {
+        return issueEmailOtp({
+          email,
+          purpose,
+          registrationToken,
+          pendingRegistration,
+          sendEmailFn,
+          nowProvider,
+        });
+      }
+      throw error;
+    }
+  }
+
+  const delivery = await sendEmailFn({
+    to: email,
+    subject: "Your Email Verification Code",
+    type: "emailVerificationOTP",
+    data: { otp },
+  });
+  if (!delivery?.success) {
+    await EmailOtpChallenge.deleteOne({ _id: challenge._id, otpHash });
+    throw otpRequestError(
+      502,
+      "Could not send a verification code. Please try again.",
+    );
+  }
+
+  return {
+    registrationToken: nextRegistrationToken,
+    resendAfterSeconds: Math.ceil(OTP_RESEND_COOLDOWN_MS / 1000),
+  };
+};
 
 export const createUser = async (req, res) => {
   try {
-    if (req.body?.verificationToken) {
-      const { verificationToken } = req.body;
-      const registration = getRegistrationChallenge(verificationToken);
-      if (!registration?.verified) {
-        return res.status(401).json({ success: false, message: "Verify your mobile number before creating an account." });
-      }
-
-      const existingUser = await User.findOne({
-        $or: [{ phone: registration.phone }, { email: registration.email }],
-      });
-      if (existingUser) {
-        clearRegistrationChallenge(verificationToken);
-        return res.status(409).json({ success: false, message: "This email or mobile is already registered." });
-      }
-
-      const user = await User.create({
-        name: registration.name,
-        email: registration.email,
-        password: await hash(registration.password, 10),
-        phone: registration.phone,
-        profileCompletionRequired: true,
-      });
-      clearRegistrationChallenge(verificationToken);
-
-      const token = generateToken(user);
-      res.cookie("token", token, loginCookieOptions);
-      return res.status(201).json({
-        success: true,
-        message: "Account created successfully.",
-        token,
-        user: sanitizeUser(user),
-      });
-    }
-
-    const { phone, otp } = req.body;
-
-    if (!phone || !otp) {
+    const verificationToken = req.body?.verificationToken;
+    if (typeof verificationToken !== "string" || verificationToken.length !== 64) {
       return res.status(400).json({
         success: false,
-        message: "phone and otp number are required.",
+        message: "A verified email registration session is required.",
       });
     }
 
-    if (!validateOTP(phone, otp)) {
-      return res.status(401).json({
+    const now = new Date();
+    const sessionHash = hashRegistrationToken(verificationToken);
+    const registration = await EmailOtpChallenge.findOne({
+      purpose: "signup",
+      registrationTokenHash: sessionHash,
+      verifiedAt: { $ne: null },
+      consumedAt: null,
+      expiresAt: { $gt: now },
+    }).select("+passwordHash +name +phone");
+
+    if (!registration) {
+      return res.status(410).json({
         success: false,
-        message: "OTP IS Invalid!"
-      })
+        message: "Email verification has expired. Please start signup again.",
+      });
     }
 
-    const existingUser = await User.findOne({ phone: phone.trim() });
-
+    const existingUser = await User.findOne({
+      $or: [
+        { phone: registration.phone },
+        { email: { $regex: `^${escapeRegex(registration.email)}$`, $options: "i" } },
+      ],
+    }).select("_id");
     if (existingUser) {
-      return res.status(200).json({
-        success: true,
-        message:
-          `Welcome back! Logged in successfully.`,
+      return res.status(409).json({
+        success: false,
+        message: "This email or mobile is already registered. Please use different details.",
+      });
+    }
+
+    const claimedRegistration = await EmailOtpChallenge.findOneAndUpdate(
+      {
+        _id: registration._id,
+        verifiedAt: { $ne: null },
+        consumedAt: null,
+        expiresAt: { $gt: now },
+      },
+      { $set: { consumedAt: now } },
+      { new: true },
+    ).select("+passwordHash +name +phone");
+    if (!claimedRegistration) {
+      return res.status(410).json({
+        success: false,
+        message: "This registration has already been completed or has expired.",
       });
     }
 
     const user = await User.create({
-      phone: phone.trim(),
+      name: claimedRegistration.name,
+      email: claimedRegistration.email,
+      password: claimedRegistration.passwordHash,
+      phone: claimedRegistration.phone,
+      profileCompletionRequired: true,
     });
 
+    const token = generateToken(user);
+    res.cookie("token", token, loginCookieOptions);
     return res.status(201).json({
       success: true,
       message: "Account created successfully.",
+      token,
       user: sanitizeUser(user),
     });
-
   } catch (error) {
     if (error?.code === 11000) {
       return res.status(409).json({
         success: false,
-        message: req.body?.verificationToken
-          ? "This email or mobile is already registered. Please use different details."
-          : "This phone number is already registered. Please use another number.",
+        message: "This email or mobile is already registered. Please use different details.",
       });
     }
 
@@ -149,48 +307,94 @@ export const createUser = async (req, res) => {
 
 export const loginUser = async (req, res) => {
   try {
-    const { phone, otp } = req.body;
-
-
-    if (!phone || !otp) {
+    const email = normalizeEmail(req.body?.email);
+    const otp = String(req.body?.otp || "");
+    if (!validEmail(email) || !/^\d{6}$/.test(otp)) {
       return res.status(400).json({
         success: false,
-        message: "phone and otp number are required.",
+        message: "A valid email address and six-digit verification code are required.",
       });
     }
 
-    if (!validateOTP(phone, otp)) {
-      return res.status(401).json({
+    const now = new Date();
+    const challenge = await EmailOtpChallenge.findOne({
+      email,
+      purpose: "login",
+      consumedAt: null,
+      expiresAt: { $gt: now },
+    }).select("+otpHash");
+    if (!challenge) {
+      return res.status(410).json({
         success: false,
-        message: "OTP IS Invalid!"
-      })
+        message: "This verification code has expired. Please request a new code.",
+      });
+    }
+    if (challenge.attempts >= OTP_MAX_ATTEMPTS) {
+      return res.status(429).json({
+        success: false,
+        message: "Too many incorrect codes. Please request a new code.",
+      });
     }
 
-    const user = await User.findOne({ phone });
+    const expectedHash = hashEmailOtp({ otp, email, purpose: "login" });
+    if (!secureHashEquals(challenge.otpHash, expectedHash)) {
+      const attempt = await EmailOtpChallenge.findOneAndUpdate(
+        {
+          _id: challenge._id,
+          consumedAt: null,
+          expiresAt: { $gt: now },
+          attempts: { $lt: OTP_MAX_ATTEMPTS },
+        },
+        { $inc: { attempts: 1 } },
+        { new: true },
+      );
+      const tooManyAttempts = !attempt || attempt.attempts >= OTP_MAX_ATTEMPTS;
+      return res.status(tooManyAttempts ? 429 : 401).json({
+        success: false,
+        message: tooManyAttempts
+          ? "Too many incorrect codes. Please request a new code."
+          : "The verification code is incorrect.",
+      });
+    }
 
+    const user = await User.findOne({
+      email: { $regex: `^${escapeRegex(email)}$`, $options: "i" },
+    });
     if (!user) {
       return res.status(404).json({
         success: false,
-        message:
-          "No account was found with this phone number. Please sign up first.",
+        message: "No account was found with this email address. Please sign up first.",
       });
     }
-
     if (user.status === "blocked") {
       return res.status(403).json({
         success: false,
-        message:
-          "Your account has been blocked. Please contact support for help.",
+        message: "Your account has been blocked. Please contact support for help.",
+      });
+    }
+
+    const consumedChallenge = await EmailOtpChallenge.findOneAndUpdate(
+      {
+        _id: challenge._id,
+        otpHash: challenge.otpHash,
+        consumedAt: null,
+        expiresAt: { $gt: now },
+        attempts: { $lt: OTP_MAX_ATTEMPTS },
+      },
+      { $set: { consumedAt: now }, $unset: { otpHash: "" } },
+      { new: true },
+    );
+    if (!consumedChallenge) {
+      return res.status(401).json({
+        success: false,
+        message: "This verification code is no longer valid. Please request a new code.",
       });
     }
 
     user.lastLogin = new Date();
     await user.save();
-
     const token = generateToken(user);
-
     res.cookie("token", token, loginCookieOptions);
-
     return res.status(200).json({
       success: true,
       message: "Login successful.",
@@ -198,14 +402,6 @@ export const loginUser = async (req, res) => {
       user: sanitizeUser(user),
     });
   } catch (error) {
-    if (error?.code?.startsWith?.("auth/")) {
-      return res.status(401).json({
-        success: false,
-        message:
-          "Your login token is invalid or expired. Please request a new OTP and try again.",
-      });
-    }
-
     return sendServerError(res, error, "Login User Error");
   }
 };
@@ -233,9 +429,6 @@ export const sendOTPToPhone = async (req, res) => {
 
     setOTP({ otp: otpCode, phone: phone, expiry: Date.now() + 5 * 60 * 1000 });
 
-    console.log("OTP :", otpCode);
-
-
     // const response = await axios.post(
     //   "https://mysmsgate.net/api/v1/send",
     //   {
@@ -255,16 +448,9 @@ export const sendOTPToPhone = async (req, res) => {
     // const result = await sendSms(phone, `${otpCode}`)
     // console.log('SMS RES :', result);
 
-    const response = {
-      otp: otpCode,
-      status: "sent"
-    }
-
-
     return res.status(200).json({
       success: true,
       message: "OTP SENT SUCCESSFULLY",
-      data: response.data
     });
 
   } catch (error) {
@@ -279,23 +465,44 @@ export const sendOTPToPhone = async (req, res) => {
 export const sendRegistrationOTP = async (req, res) => {
   try {
     const { registrationToken } = req.body || {};
-    let registration;
+    let pendingRegistration;
+    let normalizedEmail;
 
     if (registrationToken) {
-      registration = getRegistrationChallenge(registrationToken);
-      if (!registration || registration.verified) {
-        return res.status(410).json({ success: false, message: "This registration session has expired. Please start again." });
+      if (typeof registrationToken !== "string" || registrationToken.length !== 64) {
+        return res.status(410).json({
+          success: false,
+          message: "This registration session has expired. Please start again.",
+        });
       }
+      const challenge = await EmailOtpChallenge.findOne({
+        email: { $exists: true },
+        purpose: "signup",
+        registrationTokenHash: hashRegistrationToken(registrationToken),
+        consumedAt: null,
+      }).select("+passwordHash +name +phone");
+      if (!challenge || challenge.verifiedAt) {
+        return res.status(410).json({
+          success: false,
+          message: "This registration session has expired. Please start again.",
+        });
+      }
+      normalizedEmail = challenge.email;
+      pendingRegistration = {
+        name: challenge.name,
+        phone: challenge.phone,
+        passwordHash: challenge.passwordHash,
+      };
     } else {
       const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
-      const email = normalizeEmail(req.body?.email);
+      normalizedEmail = normalizeEmail(req.body?.email);
       const phone = typeof req.body?.phone === "string" ? req.body.phone.trim() : "";
       const password = req.body?.password;
 
       if (name.length < 2 || name.length > 80) {
         return res.status(400).json({ success: false, message: "Enter a name between 2 and 80 characters." });
       }
-      if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      if (!validEmail(normalizedEmail)) {
         return res.status(400).json({ success: false, message: "Enter a valid email address." });
       }
       if (!/^[6-9]\d{9}$/.test(phone)) {
@@ -307,82 +514,149 @@ export const sendRegistrationOTP = async (req, res) => {
 
       const [phoneOwner, emailOwner] = await Promise.all([
         User.findOne({ phone }).select("_id"),
-        User.findOne({ email: { $regex: `^${escapeRegex(email)}$`, $options: "i" } }).select("_id"),
+        User.findOne({ email: { $regex: `^${escapeRegex(normalizedEmail)}$`, $options: "i" } }).select("_id"),
       ]);
       if (phoneOwner) return res.status(409).json({ success: false, message: "This mobile number is already registered." });
       if (emailOwner) return res.status(409).json({ success: false, message: "This email is already registered." });
 
-      registration = {
-        token: crypto.randomBytes(32).toString("hex"),
+      pendingRegistration = {
         name,
-        email,
         phone,
-        password,
-        verified: false,
-        attempts: 0,
+        passwordHash: await hash(password, 10),
       };
     }
 
-    registration.otp = generateOTP();
-    registration.expiry = Date.now() + 5 * 60 * 1000;
-    registration.verified = false;
-    registration.attempts = 0;
-    setRegistrationChallenge(registration);
-
-    try {
-      if (process.env.INFOBIP_BASE_URL && process.env.INFOBIP_API_KEY) {
-        await sendSms(registration.phone, `Your AUREVE verification code is ${registration.otp}. It expires in 5 minutes.`);
-      } else if (process.env.NODE_ENV === "production") {
-        clearRegistrationChallenge(registration.token);
-        return res.status(503).json({ success: false, message: "Mobile verification is temporarily unavailable." });
-      } else {
-        console.log("Registration OTP generated for local development.", { phone: registration.phone, otp: registration.otp });
-      }
-    } catch (error) {
-      clearRegistrationChallenge(registration.token);
-      console.error("Registration OTP delivery failed:", error?.message || error);
-      return res.status(502).json({ success: false, message: "Could not send a verification code. Please try again." });
-    }
-
+    const result = await issueEmailOtp({
+      email: normalizedEmail,
+      purpose: "signup",
+      registrationToken,
+      pendingRegistration,
+    });
     return res.status(200).json({
       success: true,
-      message: "Verification code sent to your mobile.",
-      registrationToken: registration.token,
+      message: "Verification code sent to your email.",
+      registrationToken: result.registrationToken,
+      resendAfterSeconds: result.resendAfterSeconds,
     });
   } catch (error) {
+    if (error?.statusCode) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+        ...(error.retryAfterSeconds ? { retryAfterSeconds: error.retryAfterSeconds } : {}),
+      });
+    }
     return sendServerError(res, error, "Send Registration OTP Error");
   }
 };
 
 export const verifyRegistrationOTP = async (req, res) => {
   try {
-    const { registrationToken, otp } = req.body || {};
-    if (!registrationToken || !/^\d{6}$/.test(String(otp || ""))) {
+    const { registrationToken } = req.body || {};
+    const otp = String(req.body?.otp || "");
+    if (
+      typeof registrationToken !== "string" ||
+      registrationToken.length !== 64 ||
+      !/^\d{6}$/.test(otp)
+    ) {
       return res.status(400).json({ success: false, message: "Enter the six-digit verification code." });
     }
 
-    const registration = getRegistrationChallenge(registrationToken);
-    if (!registration) {
+    const now = new Date();
+    const challenge = await EmailOtpChallenge.findOne({
+      purpose: "signup",
+      registrationTokenHash: hashRegistrationToken(registrationToken),
+      consumedAt: null,
+      expiresAt: { $gt: now },
+    }).select("+otpHash");
+    if (!challenge) {
       return res.status(410).json({ success: false, message: "This registration session has expired. Please request a new code." });
     }
-    if (registration.verified) {
-      return res.status(200).json({ success: true, message: "Mobile number already verified." });
+    if (challenge.verifiedAt) {
+      return res.status(410).json({ success: false, message: "This verification code has already been used." });
     }
-    if (registration.attempts >= 5) {
-      clearRegistrationChallenge(registrationToken);
+    if (challenge.attempts >= OTP_MAX_ATTEMPTS) {
       return res.status(429).json({ success: false, message: "Too many incorrect codes. Please request a new code." });
     }
-    if (registration.otp !== String(otp)) {
-      registration.attempts += 1;
-      setRegistrationChallenge(registration);
-      return res.status(401).json({ success: false, message: "The verification code is incorrect." });
+
+    const expectedHash = hashEmailOtp({ otp, email: challenge.email, purpose: "signup" });
+    if (!secureHashEquals(challenge.otpHash, expectedHash)) {
+      const attempt = await EmailOtpChallenge.findOneAndUpdate(
+        {
+          _id: challenge._id,
+          consumedAt: null,
+          expiresAt: { $gt: now },
+          attempts: { $lt: OTP_MAX_ATTEMPTS },
+        },
+        { $inc: { attempts: 1 } },
+        { new: true },
+      );
+      const tooManyAttempts = !attempt || attempt.attempts >= OTP_MAX_ATTEMPTS;
+      return res.status(tooManyAttempts ? 429 : 401).json({
+        success: false,
+        message: tooManyAttempts
+          ? "Too many incorrect codes. Please request a new code."
+          : "The verification code is incorrect.",
+      });
     }
 
-    registration.verified = true;
-    setRegistrationChallenge(registration);
-    return res.status(200).json({ success: true, message: "Mobile number verified successfully." });
+    const verified = await EmailOtpChallenge.findOneAndUpdate(
+      {
+        _id: challenge._id,
+        otpHash: challenge.otpHash,
+        verifiedAt: null,
+        consumedAt: null,
+        expiresAt: { $gt: now },
+        attempts: { $lt: OTP_MAX_ATTEMPTS },
+      },
+      { $set: { verifiedAt: now }, $unset: { otpHash: "" } },
+      { new: true },
+    );
+    if (!verified) {
+      return res.status(410).json({ success: false, message: "This verification code is no longer valid. Please request a new code." });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Email verified successfully.",
+    });
   } catch (error) {
     return sendServerError(res, error, "Verify Registration OTP Error");
+  }
+};
+
+export const sendLoginEmailOTP = async (req, res) => {
+  try {
+    const email = normalizeEmail(req.body?.email);
+    if (!validEmail(email)) {
+      return res.status(400).json({ success: false, message: "Enter a valid email address." });
+    }
+
+    const user = await User.findOne({
+      email: { $regex: `^${escapeRegex(email)}$`, $options: "i" },
+    }).select("_id status");
+    if (!user) {
+      return res.status(404).json({ success: false, message: "No account was found with this email address. Please sign up first." });
+    }
+    if (user.status === "blocked") {
+      return res.status(403).json({ success: false, message: "Your account has been blocked. Please contact support for help." });
+    }
+
+    const result = await issueEmailOtp({ email, purpose: "login" });
+    return res.status(200).json({
+      success: true,
+      message: "Verification code sent to your email.",
+      resendAfterSeconds: result.resendAfterSeconds,
+    });
+  } catch (error) {
+    if (error?.statusCode) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+        ...(error.retryAfterSeconds ? { retryAfterSeconds: error.retryAfterSeconds } : {}),
+      });
+    }
+    return sendServerError(res, error, "Send Login OTP Error");
   }
 };
 

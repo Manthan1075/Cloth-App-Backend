@@ -6,6 +6,7 @@ import {
   adminOrderPlacedTemplate,
   adminOrderEventTemplate,
   customerOrderEventTemplate,
+  emailVerificationOTPTemplate,
 } from "./emailTemplate.js";
 
 const transporter = createTransport({
@@ -45,6 +46,10 @@ export const sendEmail = async ({ to, subject, type, data }) => {
 
       case "forgetPassword":
         html = forgetPassTemplate(data);
+        break;
+
+      case "emailVerificationOTP":
+        html = emailVerificationOTPTemplate(data);
         break;
 
       default:

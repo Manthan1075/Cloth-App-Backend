@@ -8,6 +8,23 @@ const buttonStyle = `
   font-weight:bold;
 `;
 
+export const emailVerificationOTPTemplate = ({ otp }) => `
+  <div style="margin:0;background:#f7f5f1;padding:32px 12px;font-family:Arial,sans-serif;color:#25221e">
+    <div style="max-width:560px;margin:auto;background:#fff;border:1px solid #ebe6de;border-radius:18px;overflow:hidden">
+      <div style="padding:28px 30px;background:#29251f;color:#fff;text-align:center">
+        <div style="font-size:12px;letter-spacing:4px;color:#d5b27c">A U R E V E</div>
+        <h1 style="font-family:Georgia,serif;font-weight:400;margin:18px 0 0;font-size:26px">Your email verification code</h1>
+      </div>
+      <div style="padding:30px;text-align:center">
+        <p style="margin:0 0 20px;color:#514b43;font-size:15px;line-height:1.7">Use this code to verify your email address and continue to your AUREVE account.</p>
+        <div style="display:inline-block;padding:15px 24px;border:1px solid #e8dfd1;border-radius:12px;background:#faf8f4;color:#29251f;font-size:32px;font-weight:700;letter-spacing:10px">${escapeEmailHtml(otp)}</div>
+        <p style="margin:22px 0 10px;color:#81796e;font-size:14px">This code expires in <strong>5 minutes</strong>.</p>
+        <p style="margin:0;color:#9a5142;font-size:12px;line-height:1.6">For your security, never share this code. AUREVE will never ask you to disclose it.</p>
+      </div>
+      <div style="padding:16px 24px;background:#faf9f7;color:#888;font-size:11px;text-align:center">AUREVE · Thoughtfully made, beautifully yours</div>
+    </div>
+  </div>`;
+
 export const orderPlacedTemplate = ({ customerName, orderId, orderNumber, items = [], totalAmount, paymentMethod }) => {
   const itemRows = items.map((item) => `<tr>
     <td style="padding:14px 10px;border-bottom:1px solid #eee;width:68px">${item.image ? `<img src="${item.image}" alt="" width="56" height="68" style="display:block;object-fit:cover;border-radius:8px"/>` : ""}</td>

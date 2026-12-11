@@ -20,6 +20,8 @@ const sendServerError = (res, error, label) => {
 const isValidObjectId = (id) =>
     mongoose.Types.ObjectId.isValid(id);
 
+const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 const generateSKU = (
     productName,
     color,
@@ -50,18 +52,32 @@ export const createVariant = async (req, res) => {
             currentStock = 0,
         } = req.body;
 
-        if (
-            !product ||
-            !color ||
-            !size ||
-            !mrp ||
-            !sellingPrice
-        ) {
+        if (!isValidObjectId(product)) {
             return res.status(400).json({
                 success: false,
-                message:
-                    "Product, color, size, MRP and selling price are required.",
+                message: "Choose a valid product before adding a variant.",
             });
+        }
+
+        const trimmedColor = typeof color === "string" ? color.trim() : "";
+        const trimmedSize = typeof size === "string" ? size.trim() : "";
+        const numericMrp = Number(mrp);
+        const numericSellingPrice = Number(sellingPrice);
+        const numericStock = Number(currentStock);
+        if (!trimmedColor || trimmedColor.length > 60 || !trimmedSize || trimmedSize.length > 60) {
+            return res.status(400).json({ success: false, message: "Color and size are required and must be 60 characters or fewer." });
+        }
+        if (!Number.isFinite(numericMrp) || numericMrp <= 0 || !Number.isFinite(numericSellingPrice) || numericSellingPrice <= 0) {
+            return res.status(400).json({ success: false, message: "Enter valid positive prices for MRP and selling price." });
+        }
+        if (numericSellingPrice > numericMrp) {
+            return res.status(400).json({ success: false, message: "Selling price cannot be greater than MRP." });
+        }
+        if (!Number.isInteger(numericStock) || numericStock < 0) {
+            return res.status(400).json({ success: false, message: "Stock must be a whole number of zero or more." });
+        }
+        if ((req.files || []).length > 5) {
+            return res.status(400).json({ success: false, message: "You can upload up to five images for a variant." });
         }
 
         const productExists =
@@ -77,8 +93,8 @@ export const createVariant = async (req, res) => {
         const existingVariant =
             await ProductVariant.findOne({
                 product,
-                color: color.trim(),
-                size: size.trim(),
+                color: { $regex: `^${escapeRegex(trimmedColor)}$`, $options: "i" },
+                size: { $regex: `^${escapeRegex(trimmedSize)}$`, $options: "i" },
             });
 
         if (existingVariant) {
@@ -111,21 +127,19 @@ export const createVariant = async (req, res) => {
 
         const sku = generateSKU(
             productExists.name,
-            color,
-            size
+            trimmedColor,
+            trimmedSize
         );
 
         const variant =
             await ProductVariant.create({
                 product,
                 sku,
-                color: color.trim(),
-                size: size.trim(),
-                mrp: Number(mrp),
-                sellingPrice:
-                    Number(sellingPrice),
-                currentStock:
-                    Number(currentStock),
+                color: trimmedColor,
+                size: trimmedSize,
+                mrp: numericMrp,
+                sellingPrice: numericSellingPrice,
+                currentStock: numericStock,
                 coverImage:
                     uploadedImages[0] ||
                     null,
@@ -139,6 +153,12 @@ export const createVariant = async (req, res) => {
             variant,
         });
     } catch (error) {
+        if (error?.code === 11000) {
+            return res.status(409).json({
+                success: false,
+                message: "A variant with this color and size already exists for the product.",
+            });
+        }
         return sendServerError(
             res,
             error,
