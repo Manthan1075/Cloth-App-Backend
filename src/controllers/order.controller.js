@@ -6,7 +6,7 @@ import { Product } from "../models/product.model.js";
 import { ProductVariant } from "../models/productVariant.model.js";
 import { InventoryTransaction } from "../models/inventoryTransaction.model.js";
 import Razorpay from "razorpay";
-import { sendOrderEmails } from "../utils/orderNotification.js";
+import { getOrderNotificationEvent, sendOrderEmails } from "../utils/orderNotification.js";
 
 const sendServerError = (res, error, label) => {
   console.error(`${label}:`, error);
@@ -261,8 +261,9 @@ export const createOrder = async (req, res) => {
     await session.commitTransaction();
 
     await sendOrderEmails(createdOrder._id, {
+      eventKey: "ORDER_PLACED",
       notifyAdmin: true,
-      notifyCustomer: paymentMethod === "COD",
+      notifyCustomer: true,
     });
 
     return res.status(201).json({
@@ -668,6 +669,8 @@ export const updateOrderStatus = async (req, res) => {
       });
     }
 
+    const previousStatus = order.status;
+
     if (hasStockBeenDeducted(order)) order.isStockDeducted = true;
 
     /*
@@ -692,12 +695,18 @@ export const updateOrderStatus = async (req, res) => {
     }
 
     order.status = status;
+    if (status === "CANCELLED" && typeof req.body?.reason === "string") {
+      order.cancellationReason = req.body.reason.trim().slice(0, 500);
+    }
 
     await order.save({
       session,
     });
 
     await session.commitTransaction();
+
+    const eventKey = getOrderNotificationEvent(status, previousStatus);
+    if (eventKey) await sendOrderEmails(order._id, { eventKey });
 
     return res.status(200).json({
       success: true,
@@ -770,12 +779,17 @@ export const cancelOrder = async (req, res) => {
     }
 
     order.status = "CANCELLED";
+    if (typeof req.body?.reason === "string") {
+      order.cancellationReason = req.body.reason.trim().slice(0, 500);
+    }
 
     await order.save({
       session,
     });
 
     await session.commitTransaction();
+
+    await sendOrderEmails(order._id, { eventKey: "ORDER_CANCELLED" });
 
     return res.status(200).json({
       success: true,
@@ -825,14 +839,26 @@ export const requestReturn = async (req, res) => {
       });
     }
 
-    order.status = "RETURN_REQUESTED";
+    const returnUpdate = { status: "RETURN_REQUESTED" };
+    if (typeof req.body?.reason === "string") {
+      returnUpdate.returnReason = req.body.reason.trim().slice(0, 500);
+    }
 
-    await order.save();
+    const updatedOrder = await Order.findOneAndUpdate(
+      { _id: id, status: "DELIVERED" },
+      { $set: returnUpdate },
+      { new: true, runValidators: true },
+    );
+    if (!updatedOrder) {
+      return res.status(409).json({ success: false, message: "Order status changed before the return request was saved." });
+    }
+
+    await sendOrderEmails(updatedOrder._id, { eventKey: "RETURN_REQUESTED" });
 
     return res.status(200).json({
       success: true,
       message: "Return request submitted successfully.",
-      order,
+      order: updatedOrder,
     });
   } catch (error) {
     return sendServerError(res, error, "Request Return Error");
@@ -891,6 +917,9 @@ export const approveReturn = async (req, res) => {
     );
 
     order.status = "RETURNED";
+    if (typeof req.body?.reason === "string") {
+      order.returnDecisionReason = req.body.reason.trim().slice(0, 500);
+    }
 
     order.isStockDeducted = false;
 
@@ -899,6 +928,8 @@ export const approveReturn = async (req, res) => {
     });
 
     await session.commitTransaction();
+
+    await sendOrderEmails(order._id, { eventKey: "RETURN_APPROVED" });
 
     return res.status(200).json({
       success: true,
@@ -941,14 +972,26 @@ export const rejectReturn = async (req, res) => {
       });
     }
 
-    order.status = "RETURN_REJECTED";
+    const returnUpdate = { status: "RETURN_REJECTED" };
+    if (typeof req.body?.reason === "string") {
+      returnUpdate.returnDecisionReason = req.body.reason.trim().slice(0, 500);
+    }
 
-    await order.save();
+    const updatedOrder = await Order.findOneAndUpdate(
+      { _id: id, status: "RETURN_REQUESTED" },
+      { $set: returnUpdate },
+      { new: true, runValidators: true },
+    );
+    if (!updatedOrder) {
+      return res.status(409).json({ success: false, message: "Return status changed before the decision was saved." });
+    }
+
+    await sendOrderEmails(updatedOrder._id, { eventKey: "RETURN_REJECTED" });
 
     return res.status(200).json({
       success: true,
       message: "Return request rejected successfully.",
-      order,
+      order: updatedOrder,
     });
   } catch (error) {
     return sendServerError(res, error, "Reject Return Error");

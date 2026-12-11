@@ -117,12 +117,15 @@ SMTP_USER=your_email@gmail.com
 SMTP_PASSWORD=your_app_password
 ADMIN_EMAIL=orders@yourdomain.com
 
-# SMS API Configuration (OTP)
-SMS_API_KEY=your_sms_api_key
-SMS_DEVICE_ID=your_sms_device_id
+# Infobip SMS Configuration (OTP registration)
+INFOBIP_BASE_URL=https://your-infobip-api-host
+INFOBIP_API_KEY=your_infobip_api_key
+INFOBIP_SENDER=your_approved_sender_name
 ```
 
 Online checkout only accepts `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET` from the backend environment. Keep `RAZORPAY_MODE=test` while testing; the backend rejects a non-test Key ID in this mode. The browser receives only the public Key ID from the server. Restart the backend after changing environment values.
+
+In local development, registration OTPs are written to the backend console when Infobip is not configured. Production registration requires the Infobip variables above.
 
 To test checkout, select **Pay Online** on the checkout page and use the payment details provided by Razorpay's Test Mode in your Dashboard. Test payments do not collect real money. A verified payment is saved to the order as `paymentStatus: PAID`, with its Razorpay order and payment IDs. Failed or closed checkouts remain unpaid.
 

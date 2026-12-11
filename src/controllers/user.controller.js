@@ -16,6 +16,9 @@ import {
   validateToken,
   validateOTP,
   setOTP,
+  setRegistrationChallenge,
+  getRegistrationChallenge,
+  clearRegistrationChallenge,
 } from "../utils/store.js";
 import axios from 'axios';
 import { sendSms } from "../utils/sendOTP.js";
@@ -24,6 +27,10 @@ const cookieOptions = {
   httpOnly: true,
   secure: process.env.NODE_ENV === "production",
   sameSite: "strict",
+};
+
+const loginCookieOptions = {
+  ...cookieOptions,
   maxAge: 7 * 24 * 60 * 60 * 1000,
 };
 
@@ -56,6 +63,40 @@ const normalizeEmail = (email) => email?.trim().toLowerCase();
 
 export const createUser = async (req, res) => {
   try {
+    if (req.body?.verificationToken) {
+      const { verificationToken } = req.body;
+      const registration = getRegistrationChallenge(verificationToken);
+      if (!registration?.verified) {
+        return res.status(401).json({ success: false, message: "Verify your mobile number before creating an account." });
+      }
+
+      const existingUser = await User.findOne({
+        $or: [{ phone: registration.phone }, { email: registration.email }],
+      });
+      if (existingUser) {
+        clearRegistrationChallenge(verificationToken);
+        return res.status(409).json({ success: false, message: "This email or mobile is already registered." });
+      }
+
+      const user = await User.create({
+        name: registration.name,
+        email: registration.email,
+        password: await hash(registration.password, 10),
+        phone: registration.phone,
+        profileCompletionRequired: true,
+      });
+      clearRegistrationChallenge(verificationToken);
+
+      const token = generateToken(user);
+      res.cookie("token", token, loginCookieOptions);
+      return res.status(201).json({
+        success: true,
+        message: "Account created successfully.",
+        token,
+        user: sanitizeUser(user),
+      });
+    }
+
     const { phone, otp } = req.body;
 
     if (!phone || !otp) {
@@ -96,8 +137,9 @@ export const createUser = async (req, res) => {
     if (error?.code === 11000) {
       return res.status(409).json({
         success: false,
-        message:
-          "This phone number is already registered. Please use another number.",
+        message: req.body?.verificationToken
+          ? "This email or mobile is already registered. Please use different details."
+          : "This phone number is already registered. Please use another number.",
       });
     }
 
@@ -147,7 +189,7 @@ export const loginUser = async (req, res) => {
 
     const token = generateToken(user);
 
-    res.cookie("token", token, cookieOptions);
+    res.cookie("token", token, loginCookieOptions);
 
     return res.status(200).json({
       success: true,
@@ -166,6 +208,14 @@ export const loginUser = async (req, res) => {
 
     return sendServerError(res, error, "Login User Error");
   }
+};
+
+export const logoutUser = (_req, res) => {
+  res.clearCookie("token", cookieOptions);
+  return res.status(200).json({
+    success: true,
+    message: "Logged out successfully.",
+  });
 };
 
 export const sendOTPToPhone = async (req, res) => {
@@ -202,8 +252,8 @@ export const sendOTPToPhone = async (req, res) => {
     //   }
     // );
 
-    const result = await sendSms(phone, `${otpCode}`)
-    console.log('SMS RES :', result);
+    // const result = await sendSms(phone, `${otpCode}`)
+    // console.log('SMS RES :', result);
 
     const response = {
       otp: otpCode,
@@ -225,6 +275,116 @@ export const sendOTPToPhone = async (req, res) => {
     })
   }
 }
+
+export const sendRegistrationOTP = async (req, res) => {
+  try {
+    const { registrationToken } = req.body || {};
+    let registration;
+
+    if (registrationToken) {
+      registration = getRegistrationChallenge(registrationToken);
+      if (!registration || registration.verified) {
+        return res.status(410).json({ success: false, message: "This registration session has expired. Please start again." });
+      }
+    } else {
+      const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
+      const email = normalizeEmail(req.body?.email);
+      const phone = typeof req.body?.phone === "string" ? req.body.phone.trim() : "";
+      const password = req.body?.password;
+
+      if (name.length < 2 || name.length > 80) {
+        return res.status(400).json({ success: false, message: "Enter a name between 2 and 80 characters." });
+      }
+      if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return res.status(400).json({ success: false, message: "Enter a valid email address." });
+      }
+      if (!/^[6-9]\d{9}$/.test(phone)) {
+        return res.status(400).json({ success: false, message: "Enter a valid 10-digit Indian mobile number." });
+      }
+      if (typeof password !== "string" || password.length < 8 || password.length > 128) {
+        return res.status(400).json({ success: false, message: "Password must be between 8 and 128 characters." });
+      }
+
+      const [phoneOwner, emailOwner] = await Promise.all([
+        User.findOne({ phone }).select("_id"),
+        User.findOne({ email: { $regex: `^${escapeRegex(email)}$`, $options: "i" } }).select("_id"),
+      ]);
+      if (phoneOwner) return res.status(409).json({ success: false, message: "This mobile number is already registered." });
+      if (emailOwner) return res.status(409).json({ success: false, message: "This email is already registered." });
+
+      registration = {
+        token: crypto.randomBytes(32).toString("hex"),
+        name,
+        email,
+        phone,
+        password,
+        verified: false,
+        attempts: 0,
+      };
+    }
+
+    registration.otp = generateOTP();
+    registration.expiry = Date.now() + 5 * 60 * 1000;
+    registration.verified = false;
+    registration.attempts = 0;
+    setRegistrationChallenge(registration);
+
+    try {
+      if (process.env.INFOBIP_BASE_URL && process.env.INFOBIP_API_KEY) {
+        await sendSms(registration.phone, `Your AUREVE verification code is ${registration.otp}. It expires in 5 minutes.`);
+      } else if (process.env.NODE_ENV === "production") {
+        clearRegistrationChallenge(registration.token);
+        return res.status(503).json({ success: false, message: "Mobile verification is temporarily unavailable." });
+      } else {
+        console.log("Registration OTP generated for local development.", { phone: registration.phone, otp: registration.otp });
+      }
+    } catch (error) {
+      clearRegistrationChallenge(registration.token);
+      console.error("Registration OTP delivery failed:", error?.message || error);
+      return res.status(502).json({ success: false, message: "Could not send a verification code. Please try again." });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Verification code sent to your mobile.",
+      registrationToken: registration.token,
+    });
+  } catch (error) {
+    return sendServerError(res, error, "Send Registration OTP Error");
+  }
+};
+
+export const verifyRegistrationOTP = async (req, res) => {
+  try {
+    const { registrationToken, otp } = req.body || {};
+    if (!registrationToken || !/^\d{6}$/.test(String(otp || ""))) {
+      return res.status(400).json({ success: false, message: "Enter the six-digit verification code." });
+    }
+
+    const registration = getRegistrationChallenge(registrationToken);
+    if (!registration) {
+      return res.status(410).json({ success: false, message: "This registration session has expired. Please request a new code." });
+    }
+    if (registration.verified) {
+      return res.status(200).json({ success: true, message: "Mobile number already verified." });
+    }
+    if (registration.attempts >= 5) {
+      clearRegistrationChallenge(registrationToken);
+      return res.status(429).json({ success: false, message: "Too many incorrect codes. Please request a new code." });
+    }
+    if (registration.otp !== String(otp)) {
+      registration.attempts += 1;
+      setRegistrationChallenge(registration);
+      return res.status(401).json({ success: false, message: "The verification code is incorrect." });
+    }
+
+    registration.verified = true;
+    setRegistrationChallenge(registration);
+    return res.status(200).json({ success: true, message: "Mobile number verified successfully." });
+  } catch (error) {
+    return sendServerError(res, error, "Verify Registration OTP Error");
+  }
+};
 
 export const createAdmin = async (req, res) => {
   try {
@@ -318,7 +478,7 @@ export const loginAdmin = async (req, res) => {
 
     const token = generateToken(adminUser);
 
-    res.cookie("token", token, cookieOptions);
+    res.cookie("token", token, loginCookieOptions);
 
     return res.status(200).json({
       success: true,
@@ -424,6 +584,131 @@ export const editUser = async (req, res) => {
     }
 
     return sendServerError(res, error, "Edit User Error");
+  }
+};
+
+export const updateCustomerProfile = async (req, res) => {
+  try {
+    const userId = req.user?._id;
+    if (!userId || !isValidObjectId(userId)) {
+      return res.status(401).json({ success: false, message: "Please sign in to update your profile." });
+    }
+
+    if (req.user.role !== "customer") {
+      return res.status(403).json({ success: false, message: "This profile form is for customer accounts." });
+    }
+
+    const body = req.body || {};
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    const email = normalizeEmail(body.email);
+
+    if (name.length < 2 || name.length > 80) {
+      return res.status(400).json({ success: false, message: "Enter a name between 2 and 80 characters." });
+    }
+
+    if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ success: false, message: "Enter a valid email address." });
+    }
+
+    const user = await User.findById(userId);
+    if (!user) {
+      return res.status(404).json({ success: false, message: "Account not found. Please sign in again." });
+    }
+
+    if (user.status === "blocked") {
+      return res.status(403).json({ success: false, message: "This account is blocked. Please contact support." });
+    }
+
+    if (email !== user.email) {
+      const emailOwner = await User.findOne({
+        email: { $regex: `^${escapeRegex(email)}$`, $options: "i" },
+        _id: { $ne: user._id },
+      }).select("_id");
+
+      if (emailOwner) {
+        return res.status(409).json({ success: false, message: "This email is already used by another account." });
+      }
+    }
+
+    const allowedGenders = ["", "female", "male"];
+    if (Object.hasOwn(body, "gender")) {
+      if (typeof body.gender !== "string" || !allowedGenders.includes(body.gender)) {
+        return res.status(400).json({ success: false, message: "Choose a valid gender option." });
+      }
+      user.gender = body.gender;
+    }
+
+    if (Object.hasOwn(body, "dateOfBirth")) {
+      if (body.dateOfBirth === "" || body.dateOfBirth === null) {
+        user.dateOfBirth = null;
+      } else {
+        const birthDateString = typeof body.dateOfBirth === "string" ? body.dateOfBirth : "";
+        const birthDate = new Date(`${birthDateString}T00:00:00.000Z`);
+        const todayInIndia = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
+        const isValidDate = /^\d{4}-\d{2}-\d{2}$/.test(birthDateString)
+          && !Number.isNaN(birthDate.valueOf())
+          && birthDate.toISOString().slice(0, 10) === birthDateString
+          && birthDateString >= "1900-01-01"
+          && birthDateString <= todayInIndia;
+        if (!isValidDate) {
+          return res.status(400).json({ success: false, message: "Enter a valid date of birth that is not in the future." });
+        }
+        user.dateOfBirth = birthDate;
+      }
+    }
+
+    if (Object.hasOwn(body, "alternatePhone")) {
+      const alternatePhone = typeof body.alternatePhone === "string" ? body.alternatePhone.trim() : null;
+      if (alternatePhone === null || (alternatePhone && !/^[6-9]\d{9}$/.test(alternatePhone))) {
+        return res.status(400).json({ success: false, message: "Enter a valid 10-digit alternate mobile number." });
+      }
+      if (alternatePhone && alternatePhone === user.phone) {
+        return res.status(400).json({ success: false, message: "Alternate mobile number must differ from your verified mobile." });
+      }
+      user.alternatePhone = alternatePhone;
+    }
+
+    if (Object.hasOwn(body, "address")) {
+      if (!body.address || typeof body.address !== "object" || Array.isArray(body.address)) {
+        return res.status(400).json({ success: false, message: "Address must be an object." });
+      }
+
+      const address = user.address?.toObject?.() || user.address || {};
+      const nextAddress = { ...address };
+      for (const field of ["address", "city", "state", "pincode"]) {
+        if (!Object.hasOwn(body.address, field)) continue;
+        if (typeof body.address[field] !== "string") {
+          return res.status(400).json({ success: false, message: `Address ${field} must be text.` });
+        }
+        const value = body.address[field].trim();
+        const maxLength = field === "address" ? 200 : 100;
+        if (value.length > maxLength) {
+          return res.status(400).json({ success: false, message: `Address ${field} is too long.` });
+        }
+        if (field === "pincode" && value && !/^\d{6}$/.test(value)) {
+          return res.status(400).json({ success: false, message: "Enter a valid 6-digit postal code." });
+        }
+        nextAddress[field] = value;
+      }
+      user.address = nextAddress;
+    }
+
+    user.name = name;
+    user.email = email;
+    user.profileCompletedAt = user.profileCompletedAt || new Date();
+    user.profileCompletionRequired = false;
+    await user.save();
+
+    return res.status(200).json({
+      success: true,
+      message: "Your AUREVE profile has been updated.",
+      user: sanitizeUser(user),
+    });
+  } catch (error) {
+    if (error?.code === 11000) {
+      return res.status(409).json({ success: false, message: "This email is already used by another account." });
+    }
+    return sendServerError(res, error, "Update Customer Profile Error");
   }
 };
 

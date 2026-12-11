@@ -21,6 +21,33 @@ const userSchema = new mongoose.Schema(
       trim: true,
     },
 
+    gender: {
+      type: String,
+      enum: ["female", "male",""],
+      default: "",
+    },
+
+    dateOfBirth: {
+      type: Date,
+      default: null,
+    },
+
+    alternatePhone: {
+      type: String,
+      trim: true,
+      default: "",
+    },
+
+    profileCompletedAt: {
+      type: Date,
+      default: null,
+    },
+
+    profileCompletionRequired: {
+      type: Boolean,
+      default: false,
+    },
+
     password: {
       type: String,
     },

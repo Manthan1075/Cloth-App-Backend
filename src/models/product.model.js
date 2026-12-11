@@ -50,5 +50,6 @@ const productSchema = new mongoose.Schema(
 );
 
 productSchema.index({ category: 1 });
+productSchema.index({ fabric: 1 });
 
 export const Product = mongoose.model("Product", productSchema);

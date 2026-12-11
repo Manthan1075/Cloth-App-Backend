@@ -101,6 +101,27 @@ const orderSchema = new mongoose.Schema(
       default: null,
     },
 
+    cancellationReason: {
+      type: String,
+      trim: true,
+      maxlength: 500,
+      default: "",
+    },
+
+    returnReason: {
+      type: String,
+      trim: true,
+      maxlength: 500,
+      default: "",
+    },
+
+    returnDecisionReason: {
+      type: String,
+      trim: true,
+      maxlength: 500,
+      default: "",
+    },
+
     status: {
       type: String,
       enum: [

@@ -53,6 +53,29 @@ const clearOTP = (phone) => {
   otpStore.delete(phone);
 };
 
+const registrationChallengeStore = new Map();
+
+const setRegistrationChallenge = (challenge) => {
+  for (const [token, storedChallenge] of registrationChallengeStore) {
+    if (Date.now() > storedChallenge.expiry) registrationChallengeStore.delete(token);
+  }
+  registrationChallengeStore.set(challenge.token, challenge);
+};
+
+const getRegistrationChallenge = (token) => {
+  const challenge = registrationChallengeStore.get(token);
+  if (!challenge) return null;
+  if (Date.now() > challenge.expiry) {
+    registrationChallengeStore.delete(token);
+    return null;
+  }
+  return challenge;
+};
+
+const clearRegistrationChallenge = (token) => {
+  registrationChallengeStore.delete(token);
+};
+
 
 export {
   setResetToken,
@@ -63,4 +86,7 @@ export {
   validateOTP,
   clearOTP,
   getOTP,
+  setRegistrationChallenge,
+  getRegistrationChallenge,
+  clearRegistrationChallenge,
 };

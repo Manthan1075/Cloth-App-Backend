@@ -4,6 +4,8 @@ import {
   orderCanceledTemplate,
   orderPlacedTemplate,
   adminOrderPlacedTemplate,
+  adminOrderEventTemplate,
+  customerOrderEventTemplate,
 } from "./emailTemplate.js";
 
 const transporter = createTransport({
@@ -27,6 +29,14 @@ export const sendEmail = async ({ to, subject, type, data }) => {
 
       case "adminOrderPlaced":
         html = adminOrderPlacedTemplate(data);
+        break;
+
+      case "adminOrderEvent":
+        html = adminOrderEventTemplate(data);
+        break;
+
+      case "customerOrderEvent":
+        html = customerOrderEventTemplate(data);
         break;
 
       case "orderCancelled":

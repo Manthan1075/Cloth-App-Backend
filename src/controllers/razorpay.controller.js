@@ -1,6 +1,5 @@
 import crypto from "crypto";
 import { Order } from "../models/order.model.js";
-import { sendOrderEmails } from "../utils/orderNotification.js";
 
 export const verifyRazorpayPayment = async (req, res) => {
   try {
@@ -53,7 +52,6 @@ export const verifyRazorpayPayment = async (req, res) => {
     order.paymentStatus = "PAID";
     order.razorpayPaymentId = razorpay_payment_id;
     await order.save();
-    await sendOrderEmails(order._id, { notifyAdmin: false, notifyCustomer: true });
 
     return res.status(200).json({
       success: true,

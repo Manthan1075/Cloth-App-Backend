@@ -77,6 +77,9 @@ productVariantSchema.index(
   },
 );
 
+productVariantSchema.index({ isActive: 1, color: 1, product: 1 });
+productVariantSchema.index({ product: 1, isActive: 1, sellingPrice: 1 });
+
 export const ProductVariant = mongoose.model(
   "ProductVariant",
   productVariantSchema,

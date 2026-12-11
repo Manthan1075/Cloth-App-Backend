@@ -33,6 +33,81 @@ const generateSlug = (value) =>
     .replace(/\s+/g, "-")
     .replace(/-+/g, "-");
 
+const normalizeQueryValues = (value) =>
+  (Array.isArray(value) ? value : [value])
+    .filter((item) => item !== undefined && item !== null)
+    .flatMap((item) => String(item).split(","))
+    .map((item) => item.trim())
+    .filter(Boolean);
+
+const exactRegexes = (values) =>
+  values.map((value) => new RegExp(`^${escapeRegex(value)}$`, "i"));
+
+const buildProductFilter = async ({ search, category, material, gender, isAvailable }) => {
+  const conditions = [];
+  const searchTerm = String(search || "").trim().slice(0, 100);
+
+  if (searchTerm) {
+    const regex = new RegExp(escapeRegex(searchTerm), "i");
+    const [categoryIds, colorProductIds] = await Promise.all([
+      Category.find({
+        isActive: true,
+        $or: [{ name: regex }, { slug: regex }],
+      }).distinct("_id"),
+      ProductVariant.find({ isActive: true, color: regex }).distinct("product"),
+    ]);
+
+    const searchConditions = [
+      { name: regex },
+      { description: regex },
+      { fabric: regex },
+    ];
+    if (categoryIds.length) searchConditions.push({ category: { $in: categoryIds } });
+    if (colorProductIds.length) searchConditions.push({ _id: { $in: colorProductIds } });
+    conditions.push({ $or: searchConditions });
+  }
+
+  const categoryValues = normalizeQueryValues(category);
+  if (categoryValues.length) {
+    const categoryIds = categoryValues
+      .filter(isValidObjectId)
+      .map((value) => new mongoose.Types.ObjectId(value));
+    const categoryNames = categoryValues.filter((value) => !isValidObjectId(value));
+
+    if (categoryNames.length) {
+      const nameRegexes = exactRegexes(categoryNames);
+      const resolvedIds = await Category.find({
+        isActive: true,
+        $or: [
+          { name: { $in: nameRegexes } },
+          { slug: { $in: nameRegexes } },
+        ],
+      }).distinct("_id");
+      categoryIds.push(...resolvedIds);
+    }
+
+    const uniqueCategoryIds = [...new Map(categoryIds.map((id) => [String(id), id])).values()];
+    conditions.push({ category: { $in: uniqueCategoryIds } });
+  }
+
+  const materials = normalizeQueryValues(material);
+  if (materials.length) {
+    conditions.push({ fabric: { $in: exactRegexes(materials) } });
+  }
+
+  const genders = normalizeQueryValues(gender).map((value) => value.toLowerCase());
+  if (genders.length) {
+    conditions.push({ genders: { $in: genders } });
+  }
+
+  if (isAvailable === "true" || isAvailable === "false") {
+    conditions.push({ isAvailable: isAvailable === "true" });
+  }
+
+  if (!conditions.length) return {};
+  return conditions.length === 1 ? conditions[0] : { $and: conditions };
+};
+
 export const createProduct = async (req, res) => {
   try {
     const {
@@ -133,123 +208,191 @@ export const createProduct = async (req, res) => {
   }
 };
 
+const parsePrice = (value) => {
+  if (value === undefined || value === null || value === "") return null;
+  const price = Number(value);
+  return Number.isFinite(price) ? price : NaN;
+};
+
+const buildVariantFilter = ({ color, minPrice, maxPrice }) => {
+  const filter = { isActive: true };
+  const colors = normalizeQueryValues(color);
+  if (colors.length) filter.color = { $in: exactRegexes(colors) };
+
+  const price = {};
+  if (minPrice !== null) price.$gte = minPrice;
+  if (maxPrice !== null) price.$lte = maxPrice;
+  if (Object.keys(price).length) filter.sellingPrice = price;
+
+  return filter;
+};
+
+export const getProductFilterOptions = async (req, res) => {
+  try {
+    const productFilter = await buildProductFilter({ search: req.query.search });
+    const productIds = await Product.distinct("_id", productFilter);
+
+    const [categories, materials, variantOptions] = await Promise.all([
+      Product.aggregate([
+        { $match: productFilter },
+        { $group: { _id: "$category", count: { $sum: 1 } } },
+        {
+          $lookup: {
+            from: Category.collection.name,
+            localField: "_id",
+            foreignField: "_id",
+            as: "category",
+          },
+        },
+        { $unwind: "$category" },
+        { $match: { "category.isActive": true } },
+        {
+          $project: {
+            _id: "$category._id",
+            name: "$category.name",
+            slug: "$category.slug",
+            count: 1,
+          },
+        },
+        { $sort: { name: 1 } },
+      ]),
+      Product.aggregate([
+        { $match: productFilter },
+        { $match: { fabric: { $type: "string", $ne: "" } } },
+        { $group: { _id: "$fabric" } },
+        { $sort: { _id: 1 } },
+      ]),
+      ProductVariant.aggregate([
+        { $match: { product: { $in: productIds }, isActive: true } },
+        {
+          $group: {
+            _id: null,
+            minPrice: { $min: "$sellingPrice" },
+            maxPrice: { $max: "$sellingPrice" },
+            colors: { $addToSet: "$color" },
+          },
+        },
+      ]),
+    ]);
+
+    const options = variantOptions[0] || {};
+    const colors = [...new Set((options.colors || []).filter(Boolean))]
+      .sort((a, b) => a.localeCompare(b));
+
+    return res.status(200).json({
+      success: true,
+      filters: {
+        categories,
+        materials: materials.map(({ _id }) => _id),
+        colors,
+        priceRange: {
+          min: options.minPrice ?? 0,
+          max: options.maxPrice ?? 0,
+        },
+      },
+    });
+  } catch (error) {
+    return sendServerError(res, error, "Get Product Filter Options Error");
+  }
+};
+
 export const getProducts = async (req, res) => {
   try {
     const {
-      search,
-      category,
-      gender,
-      isAvailable,
       page = 1,
       limit = 10,
       sort = "newest",
     } = req.query;
+    const minPrice = parsePrice(req.query.minPrice);
+    const maxPrice = parsePrice(req.query.maxPrice);
 
-    const pageNumber = Math.max(
-      Number(page) || 1,
-      1
-    );
-
-    const limitNumber = Math.min(
-      Math.max(Number(limit) || 10, 1),
-      100
-    );
-
-    const skip =
-      (pageNumber - 1) * limitNumber;
-
-    const filter = {};
-
-    if (search) {
-      const regex = new RegExp(
-        escapeRegex(search.trim()),
-        "i"
-      );
-
-      filter.$or = [
-        { name: regex },
-        { description: regex },
-      ];
+    if (Number.isNaN(minPrice) || Number.isNaN(maxPrice) || minPrice < 0 || maxPrice < 0) {
+      return res.status(400).json({ success: false, message: "Price filters must be valid non-negative numbers." });
+    }
+    if (minPrice !== null && maxPrice !== null && minPrice > maxPrice) {
+      return res.status(400).json({ success: false, message: "Minimum price cannot exceed maximum price." });
     }
 
-    if ( // REMOVE IN FUTURE IF NOT USEFULL ...
-      category &&
-      isValidObjectId(category)
-    ) {
-      filter.category = category;
+    const pageNumber = Math.max(Number(page) || 1, 1);
+    const limitNumber = Math.min(Math.max(Number(limit) || 10, 1), 100);
+    const skip = (pageNumber - 1) * limitNumber;
+    const productFilter = await buildProductFilter(req.query);
+    const variantFilter = buildVariantFilter({
+      color: req.query.color,
+      minPrice,
+      maxPrice,
+    });
+    const hasVariantFilters =
+      normalizeQueryValues(req.query.color).length > 0
+      || minPrice !== null
+      || maxPrice !== null
+      || sort === "price_asc"
+      || sort === "price_desc";
+
+    let sortOption = { createdAt: -1, _id: -1 };
+    let variantPreviewSort = { createdAt: 1 };
+    if (sort === "oldest") sortOption = { createdAt: 1, _id: 1 };
+    if (sort === "name-asc") sortOption = { name: 1, _id: 1 };
+    if (sort === "name-desc") sortOption = { name: -1, _id: -1 };
+    if (sort === "price_asc") {
+      sortOption = { minSellingPrice: 1, createdAt: -1, _id: -1 };
+      variantPreviewSort = { sellingPrice: 1, createdAt: 1 };
+    }
+    if (sort === "price_desc") {
+      sortOption = { maxSellingPrice: -1, createdAt: -1, _id: -1 };
+      variantPreviewSort = { sellingPrice: -1, createdAt: 1 };
     }
 
-    if (gender) {
-      filter.genders = gender;
-    }
+    const [result] = await Product.aggregate([
+      { $match: productFilter },
+      {
+        $lookup: {
+          from: ProductVariant.collection.name,
+          let: { productId: "$_id" },
+          pipeline: [
+            { $match: { $expr: { $eq: ["$product", "$$productId"] } } },
+            { $match: variantFilter },
+            { $sort: variantPreviewSort },
+          ],
+          as: "matchedVariants",
+        },
+      },
+      ...(hasVariantFilters ? [{ $match: { "matchedVariants.0": { $exists: true } } }] : []),
+      {
+        $addFields: {
+          minSellingPrice: { $min: "$matchedVariants.sellingPrice" },
+          maxSellingPrice: { $max: "$matchedVariants.sellingPrice" },
+        },
+      },
+      {
+        $lookup: {
+          from: Category.collection.name,
+          localField: "category",
+          foreignField: "_id",
+          as: "category",
+        },
+      },
+      { $unwind: { path: "$category", preserveNullAndEmptyArrays: true } },
+      {
+        $facet: {
+          metadata: [{ $count: "totalProducts" }],
+          products: [
+            { $sort: sortOption },
+            { $skip: skip },
+            { $limit: limitNumber },
+          ],
+        },
+      },
+    ]);
 
-    if (
-      typeof isAvailable !==
-      "undefined"
-    ) {
-      filter.isAvailable =
-        isAvailable === "true";
-    }
-
-    let sortOption = {
-      createdAt: -1,
-    };
-
-    if (sort === "oldest")
-      sortOption = {
-        createdAt: 1,
-      };
-
-    if (sort === "name-asc")
-      sortOption = {
-        name: 1,
-      };
-
-    if (sort === "name-desc")
-      sortOption = {
-        name: -1,
-      };
-
-    const [products, totalProducts] =
-      await Promise.all([
-        Product.find(filter)
-          .populate(
-            "category",
-            "name slug"
-          )
-          .sort(sortOption)
-          .skip(skip)
-          .limit(limitNumber)
-          .lean(),
-
-        Product.countDocuments(
-          filter
-        ),
-      ]);
-
-    // Enrich each product with its first active variant's price & image data
-    const productIds = products.map(p => p._id);
-    const variants = await ProductVariant.find({
-      product: { $in: productIds },
-      isActive: true,
-    }).sort({ createdAt: 1 }).lean();
-
-    // Group variants by product id
-    const variantMap = {};
-    for (const v of variants) {
-      const pid = v.product.toString();
-      if (!variantMap[pid]) {
-        variantMap[pid] = v;
-      }
-    }
-
-    // Attach variant data to each product
-    const enrichedProducts = products.map(product => {
-      const variant = variantMap[product._id.toString()];
+    const totalProducts = result?.metadata?.[0]?.totalProducts || 0;
+    const products = (result?.products || []).map((product) => {
+      const { matchedVariants = [], minSellingPrice, maxSellingPrice, ...productData } = product;
+      const variant = matchedVariants[0];
       return {
-        ...product,
+        ...productData,
         coverImage: variant?.coverImage || null,
-        sellingPrice: variant?.sellingPrice ?? null,
+        sellingPrice: variant?.sellingPrice ?? minSellingPrice ?? null,
         mrp: variant?.mrp ?? null,
         images: variant?.images || [],
         variants: variant ? [variant] : [],
@@ -258,22 +401,13 @@ export const getProducts = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      products: enrichedProducts,
+      products,
       totalProducts,
-      currentPage:
-        pageNumber,
-      totalPages:
-        Math.ceil(
-          totalProducts /
-          limitNumber
-        ) || 1,
+      currentPage: pageNumber,
+      totalPages: Math.ceil(totalProducts / limitNumber) || 1,
     });
   } catch (error) {
-    return sendServerError(
-      res,
-      error,
-      "Get Products Error"
-    );
+    return sendServerError(res, error, "Get Products Error");
   }
 };
 

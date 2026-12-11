@@ -2,6 +2,7 @@ import express from "express";
 import {
   createProduct,
   getProducts,
+  getProductFilterOptions,
   getProductById,
   updateProduct,
   deleteProduct,
@@ -13,6 +14,7 @@ import { adminAuthMiddleware } from "../middleware/adminAuth.middleware.js";
 const router = express.Router();
 
 router.post("/add", adminAuthMiddleware, upload.array("images"), createProduct);
+router.get("/filters", getProductFilterOptions);
 router.get("/get", getProducts);
 router.get("/get-product/:id", getProductById);
 router.patch("/edit/:id", adminAuthMiddleware, updateProduct);
